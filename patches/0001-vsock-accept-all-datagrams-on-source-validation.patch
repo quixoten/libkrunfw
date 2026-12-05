@@ -1,0 +1,37 @@
+From: Devin Christensen <quixoten@gmail.com>
+Subject: [PATCH] vsock: accept all datagrams on source validation
+
+libkrunfw 5.6.4 (kernel 6.12.115) brought in upstream commit ec231dd3b14e,
+which makes vsock_check_source() drop packets that don't come from the
+socket's stored peer. cb18e1849e exempted unconnected datagram sockets, but
+TSI also connects its vsock datagram socket when the guest connect()s a UDP
+socket. libkrun 1.19.8 sends the proxied replies with source port 0 and the
+CIDs swapped, so every reply to a connected UDP socket is dropped. glibc's
+resolver uses connected UDP sockets, so DNS times out in krun guests.
+
+Exempt all datagram sockets, as 5.6.2 effectively did.
+
+See https://github.com/containers/libkrunfw/issues/157
+
+Assisted-by: Claude Code:claude-opus-5.5
+---
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -386,9 +386,14 @@
+ 	if (vsk->transport != transport)
+ 		return false;
+ 
+-	/* Datagram sockets without a peer can receive from any source. */
+-	if (sk_vsock(vsk)->sk_type == SOCK_DGRAM &&
+-	    !vsock_addr_bound(&vsk->remote_addr))
++	/* Datagram sockets can receive from any source. TSI connects its vsock
++	 * datagram socket when the guest connect()s a UDP socket, but libkrun
++	 * (<= 1.19.8) sends proxied replies with source port 0 and swapped CIDs,
++	 * so checking the stored peer would drop every reply. glibc's resolver
++	 * uses connected UDP sockets, so this broke DNS in krun guests.
++	 * See https://github.com/containers/libkrunfw/issues/157
++	 */
++	if (sk_vsock(vsk)->sk_type == SOCK_DGRAM)
+ 		return true;
+ 
+ 	if (src->svm_port != vsk->remote_addr.svm_port)

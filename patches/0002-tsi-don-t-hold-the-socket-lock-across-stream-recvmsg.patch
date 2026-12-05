@@ -1,0 +1,68 @@
+From: Devin Christensen <quixoten@gmail.com>
+Subject: [PATCH] tsi: don't hold the socket lock across stream recvmsg
+
+tsi_stream_recvmsg() keeps the TSI socket locked while it blocks in the
+transport's recvmsg(). tsi_stream_sendmsg() takes the same lock, so while
+one thread waits to receive on a stream socket, no other thread can send
+on it. git push over git:// deadlocks this way: its sideband demuxer
+blocks in recv() while the main thread tries to send the pack.
+
+Pick the transport under the lock, then release it before calling
+recvmsg(), as the libkrunfw-linux-7.3.x branch does. The caller holds a
+reference to the file, so tsi_release() can't free the transport sockets
+while recvmsg() is waiting.
+
+Assisted-by: Claude Code:claude-opus-5.5
+---
+--- a/net/tsi/af_tsi.c
++++ b/net/tsi/af_tsi.c
+@@ -1279,32 +1279,36 @@
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct tsi_sock *tsk;
+-	struct socket *isocket;
+-	struct socket *vsocket;
+-	int err;
++	struct socket *transport;
+ 
+ 	lock_sock(sk);
+ 	tsk = tsi_sk(sock->sk);
+-	isocket = tsk->isocket;
+-	vsocket = tsk->vsocket;
+ 
+-	pr_debug("%s: s=%p vs=%p is=%p st=%d\n", __func__, sock, vsocket,
+-		 isocket, tsk->status);
++	pr_debug("%s: s=%p vs=%p is=%p st=%d\n", __func__, sock, tsk->vsocket,
++		 tsk->isocket, tsk->status);
+ 
+ 	switch (tsk->status) {
+-	case S_HYBRID:
+-		err = -ENOTCONN;
+-		break;
+ 	case S_INET:
+-		err = isocket->ops->recvmsg(isocket, msg, len, flags);
++		transport = tsk->isocket;
+ 		break;
+ 	case S_VSOCK:
+-		err = vsocket->ops->recvmsg(vsocket, msg, len, flags);
++		transport = tsk->vsocket;
+ 		break;
++	default:
++		release_sock(sk);
++		return -ENOTCONN;
+ 	}
+ 
+ 	release_sock(sk);
+-	return err;
++
++	/*
++	 * Don't hold the TSI socket lock while blocking in recvmsg(), or a
++	 * concurrent sendmsg() on the same socket waits for it forever (e.g.
++	 * git push, which reads the remote's progress in a separate thread).
++	 * The caller keeps the TSI socket alive, so tsi_release() cannot
++	 * release its transport sockets while recvmsg() is waiting.
++	 */
++	return transport->ops->recvmsg(transport, msg, len, flags);
+ }
+ 
+ static int tsi_dgram_recvmsg(struct socket *sock, struct msghdr *msg,
